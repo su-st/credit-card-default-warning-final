@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pandas as pd
 import pytest
 from streamlit.testing.v1 import AppTest
+from navigation_helpers import navigate
 
 from app import data
 from src.registry import IntegrityError, Registry, file_hash
@@ -123,13 +124,13 @@ def test_formal_pages_and_switch_clear_drafts(formal,monkeypatch):
     assert any('正式歷史回測（L2 測試集）' in x.value for x in ui.info)
     assert any('6,000' in x.value for x in ui.caption)
     assert ui.metric[0].value=='1,200'
-    ui.radio(key='page').set_value('公平性監控').run()
+    navigate(ui, 'fairness')
     assert not ui.exception and not ui.error and len(ui.metric)>=6 and len(ui.dataframe)>=4
     ui.session_state['customer_message']='old draft';ui.session_state['customer_approval']=(1,'old draft')
-    ui.radio(key='mode').set_value(data.SIMULATION).run()
+    ui.toggle(key='simulation_mode').set_value(True).run()
     assert not ui.exception and not ui.metric and not ui.dataframe
     assert 'customer_approval' not in ui.session_state and 'customer_message' not in ui.session_state
-    ui.radio(key='page').set_value('單一客戶查詢').run()
+    navigate(ui, 'customer')
     assert not ui.exception
     assert all('實際' not in x.label and '涵蓋' not in x.label for x in ui.metric)
     monkeypatch.setenv('PLATFORM_RUN_ID','nonexistent-formal')

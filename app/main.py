@@ -12,8 +12,11 @@ load_dotenv(ROOT / '.env')
 import streamlit as st  # noqa: E402
 from app.data import BACKTEST, SIMULATION, load_platform_run, page_data  # noqa: E402
 from app.views import customer, fairness, risk_list  # noqa: E402
+from app.style import apply_platform_style  # noqa: E402
 
 st.set_page_config(page_title='信用卡違約預警平台', layout='wide')
+apply_platform_style()
+st.logo(str(ROOT / 'app' / 'assets' / 'logo.svg'), size='large')
 
 try:
     bundle = load_platform_run()
@@ -21,24 +24,29 @@ except Exception as exc:
     st.error(f'平台資料驗證失敗：{exc}')
     st.stop()
 
-st.sidebar.title('違約預警平台')
-mode = st.sidebar.radio('模式', [BACKTEST, SIMULATION], key='mode')
-df, meta = page_data(bundle, mode)
-context = (meta['run_id'], meta['predictions_sha256'], mode)
-if st.session_state.get('platform_context') != context:
-    for key in list(st.session_state):
-        if key.startswith('customer_') or key in ('exp', 'msg'):
-            st.session_state.pop(key, None)
-    st.session_state['platform_context'] = context
+with st.container(key='toolbar', horizontal=True,
+                  horizontal_alignment='distribute', vertical_alignment='center'):
+    simulation = st.toggle('新資料預警（模擬）', value=False, key='simulation_mode')
+    mode = SIMULATION if simulation else BACKTEST
+    st.session_state['mode'] = mode
+    df, meta = page_data(bundle, mode)
+    context = (meta['run_id'], meta['predictions_sha256'], mode)
+    if st.session_state.get('platform_context') != context:
+        for key in list(st.session_state):
+            if key.startswith('customer_') or key in ('exp', 'msg'):
+                st.session_state.pop(key, None)
+        st.session_state['platform_context'] = context
+
+    with st.popover('模型與資料資訊'):
+        for label, value in [('model_id', meta['model_id']), ('run_id', meta['run_id']),
+                             ('policy_id', meta['policy_id']), ('資料層級', meta['level']),
+                             ('模式', mode), ('門檻', meta['threshold']), ('規則', meta['rule'])]:
+            st.caption(f'{label}：{value}')
+        cap = meta['max_list_rate']
+        st.caption('名單上限：不限制' if cap is None else f'名單上限：{cap:.0%}')
 
 if meta['level'] == 'L1-H':
-    st.sidebar.warning('開發資料，非正式結果')
-for label, value in [('model_id', meta['model_id']), ('run_id', meta['run_id']),
-                     ('policy_id', meta['policy_id']), ('資料層級', meta['level']),
-                     ('模式', mode), ('門檻', meta['threshold']), ('規則', meta['rule'])]:
-    st.sidebar.caption(f'{label}：{value}')
-cap = meta['max_list_rate']
-st.sidebar.caption('名單上限：不限制' if cap is None else f'名單上限：{cap:.0%}')
+    st.warning('開發資料，非正式結果')
 if mode == SIMULATION:
     st.warning('模擬，未串接真實銀行系統')
 elif meta['level'] == 'L2':
@@ -46,6 +54,30 @@ elif meta['level'] == 'L2':
 elif meta['level'] == 'L1-H':
     st.info('L1-H 歷史回測僅供功能確認，不是正式效能結果。')
 
-PAGES = {'每月風險名單': risk_list, '單一客戶查詢': customer, '公平性監控': fairness}
-page = st.sidebar.radio('頁面', list(PAGES), key='page')
-PAGES[page].render(df, meta)
+
+def show_risk_list():
+    risk_list.render(df, meta)
+
+
+def show_customer():
+    customer.render(df, meta)
+
+
+def show_fairness():
+    fairness.render(df, meta)
+
+
+pg = st.navigation([
+    st.Page(show_risk_list, title='每月風險名單', icon=':material/format_list_bulleted:',
+            url_path='risk-list', default=True, help='瀏覽本期預警名單、風險排名與行員摘要。'),
+    st.Page(show_customer, title='單一客戶查詢', icon=':material/person_search:',
+            url_path='customer', help='查詢客戶風險因素與產生說明及關懷草稿。'),
+    st.Page(show_fairness, title='公平性監控', icon=':material/balance:',
+            url_path='fairness', help='檢視歷史回測的族群指標與模型公平性比較。'),
+], position='top')
+# Returning to the customer page always requires fresh approval, while drafts persist.
+if st.session_state.get('platform_page') != pg.title:
+    if pg.title == '單一客戶查詢':
+        customer._invalidate_confirmation()
+    st.session_state['platform_page'] = pg.title
+pg.run()
