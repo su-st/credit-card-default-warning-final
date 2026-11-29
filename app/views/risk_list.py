@@ -15,7 +15,8 @@ def _table(frame):
 
 def _show(frame):
     st.dataframe(frame, hide_index=True, width='stretch',
-                 column_config={'風險分數': st.column_config.NumberColumn(format='%.4f')})
+                 column_config={'信用額度': st.column_config.NumberColumn(format='%,d'),
+                                '風險分數': st.column_config.NumberColumn(format='%.4f', help='風險分數用於排序，數值越高代表模型判斷的風險越高。它不是違約機率，例如分數 0.9 不代表有 90% 的機率會違約。')})
 
 
 def _staff_panel(frame):

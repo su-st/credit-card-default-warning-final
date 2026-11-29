@@ -7,6 +7,7 @@ import pandas as pd
 from pandas.testing import assert_frame_equal
 import pytest
 from streamlit.testing.v1 import AppTest
+from navigation_helpers import navigate
 
 from app import data as platform
 from app.views.risk_list import _table
@@ -125,7 +126,7 @@ def test_ui_modes_browsing_and_fairness_gate(completed,monkeypatch):
     assert not ui.exception
     labels=[m.label for m in ui.metric]
     assert '名單中實際違約人數' in labels
-    captions=' '.join(c.value for c in ui.sidebar.caption)
+    captions=' '.join(c.value for c in ui.caption)
     for key in ['model_id','run_id','policy_id','門檻','規則','資料層級','模式','名單上限']:
         assert key in captions
     expected_count=ui.metric[0].value
@@ -134,18 +135,18 @@ def test_ui_modes_browsing_and_fairness_gate(completed,monkeypatch):
     assert not ui.exception
     assert ui.metric[0].value==expected_count
     assert ui.dataframe[0].value['客戶 ID'].tolist()==expected_ids
-    ui.radio(key='mode').set_value(platform.SIMULATION).run()
+    ui.toggle(key='simulation_mode').set_value(True).run()
     assert not ui.exception
     assert [m.label for m in ui.metric]==['預警名單人數']
     assert any('模擬，未串接真實銀行系統' in w.value for w in ui.warning)
-    ui.radio(key='page').set_value('公平性監控').run()
+    navigate(ui, 'fairness')
     assert not ui.exception and not ui.metric and not ui.dataframe
     assert any('僅在歷史回測' in info.value for info in ui.info)
-    ui.radio(key='page').set_value('單一客戶查詢').run()
+    navigate(ui, 'customer')
     assert not ui.exception
     assert all('實際違約' not in m.label and '涵蓋' not in m.label for m in ui.metric)
-    ui.radio(key='mode').set_value(platform.BACKTEST).run()
-    ui.radio(key='page').set_value('公平性監控').run()
+    ui.toggle(key='simulation_mode').set_value(False).run()
+    navigate(ui, 'fairness')
     assert not ui.exception and ui.metric and ui.dataframe
 
 
@@ -153,7 +154,7 @@ def test_ui_mode_switch_invalidates_customer_approval(completed,monkeypatch):
     ui=app(completed,monkeypatch)
     ui.session_state['customer_approval']=(1,'synthetic stale approval')
     ui.session_state['customer_message']='synthetic stale text'
-    ui.radio(key='mode').set_value(platform.SIMULATION).run()
+    ui.toggle(key='simulation_mode').set_value(True).run()
     assert not ui.exception
     assert 'customer_approval' not in ui.session_state
     assert 'customer_message' not in ui.session_state
@@ -168,15 +169,103 @@ def test_ui_invalid_run_stops_before_rendering_data(completed,monkeypatch):
     assert not ui.dataframe and not ui.metric
 
 
+APPROVED_SCORE_EXPLANATIONS = frozenset({
+    '風險分數用於排序，數值越高代表模型判斷的風險越高。它不是違約機率，例如分數 0.9 不代表有 90% 的機率會違約。',
+    '風險分數用於排序，不是違約機率。',
+})
+
+
+def _assert_platform_wording(text, *, python_source):
+    import ast
+    import io
+    import tokenize
+
+    if python_source:
+        # Compare whole string values, including implicitly concatenated literals.
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if '機率' in node.value:
+                    assert node.value in APPROVED_SCORE_EXPLANATIONS, node.value
+        # Remove only exact approved literals, never arbitrary negated phrases.
+        tokens = []
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            if token.type == tokenize.STRING:
+                try:
+                    value = ast.literal_eval(token.string)
+                except (ValueError, SyntaxError):
+                    value = None
+                if isinstance(value, str) and value in APPROVED_SCORE_EXPLANATIONS:
+                    token = token._replace(string="''")
+            tokens.append(token)
+        text = tokenize.untokenize(tokens)
+    assert '機率' not in text, text
+
+
+def _platform_text_files(folder):
+    for path in folder.rglob('*'):
+        if '__pycache__' in path.relative_to(folder).parts or not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding='utf-8')
+        except UnicodeDecodeError:
+            continue
+        yield path, text
+
+
 def test_platform_wording_and_localhost_config():
     root=Path(__file__).parents[1]
-    prohibited='違約'+'機率'
-    for path in (root/'app').rglob('*'):
-        if path.is_file():
-            assert prohibited.encode() not in path.read_bytes(),path
+    for path, text in _platform_text_files(root/'app'):
+        _assert_platform_wording(text, python_source=path.suffix == '.py')
     config=tomllib.loads((root/'.streamlit/config.toml').read_text())
     assert config['server']['address']=='localhost'
     assert config['browser']['gatherUsageStats'] is False
+
+
+def test_wording_scan_includes_all_utf8_files_except_pycache(tmp_path):
+    for name in ('page.py', 'logo.svg', 'view.html', 'config.json', 'notes.md',
+                 'style.css', 'settings.toml', 'plain.txt', 'no_extension'):
+        (tmp_path/name).write_text('機率', encoding='utf-8')
+    (tmp_path/'binary.bin').write_bytes(b'\xff\xfe')
+    cache = tmp_path/'__pycache__'
+    cache.mkdir()
+    (cache/'ignored.txt').write_text('機率', encoding='utf-8')
+    scanned = dict(_platform_text_files(tmp_path))
+    assert {p.name for p in scanned} == {
+        'page.py', 'logo.svg', 'view.html', 'config.json', 'notes.md',
+        'style.css', 'settings.toml', 'plain.txt', 'no_extension',
+    }
+    for text in scanned.values():
+        with pytest.raises(AssertionError):
+            _assert_platform_wording(text, python_source=False)
+
+
+@pytest.mark.parametrize('text', sorted(APPROVED_SCORE_EXPLANATIONS))
+def test_wording_allows_only_approved_complete_strings(text):
+    _assert_platform_wording(f'st.caption({text!r})', python_source=True)
+
+
+@pytest.mark.parametrize('text', [
+    '違約機率', '機率', '這是違約機率。', '這不是違約機率。',
+    '不是違約機率，因此可以直接核准。', '模型提供機率。',
+    '前綴風險分數用於排序，不是違約機率。',
+    '風險分數用於排序，不是違約機率。額外敘述',
+])
+def test_wording_rejects_other_probability_strings(text):
+    with pytest.raises(AssertionError):
+        _assert_platform_wording(f'st.caption({text!r})', python_source=True)
+
+
+def test_wording_rejects_extra_probability_outside_whitelist():
+    allowed = sorted(APPROVED_SCORE_EXPLANATIONS)[0]
+    for source in (f'st.caption({allowed!r}); st.caption("違約機率")',
+                   f'st.caption({allowed!r} "額外機率")',
+                   'st.caption(f"不是違約機率{score}")',
+                   '# 這不是違約機率',
+                   'st.caption("違約" "機率")'):
+        with pytest.raises(AssertionError):
+            _assert_platform_wording(source, python_source=True)
+    with pytest.raises(AssertionError):
+        _assert_platform_wording('<text>機率</text>', python_source=False)
 
 
 def test_formal_level_rejected_before_handoff_access(tmp_path,monkeypatch):
@@ -202,7 +291,7 @@ def test_run_switch_refreshes_cache_and_customer_approval(completed,monkeypatch)
     monkeypatch.setenv('PLATFORM_RUN_ID',second.run_id)
     ui.run()
     assert not ui.exception and 'customer_approval' not in ui.session_state
-    assert any(second.run_id in c.value for c in ui.sidebar.caption)
+    assert any(second.run_id in c.value for c in ui.caption)
 
 
 @pytest.mark.parametrize('column',['risk_rank','in_list'])
@@ -214,3 +303,34 @@ def test_reject_forged_ranking_or_list_even_with_updated_checksum(completed,colu
     frame.to_csv(path,index=False,float_format='%.17g')
     meta=read_json(run.path/'run.json');meta['predictions_sha256']=file_hash(path);rewrite(run.path/'run.json',meta)
     with pytest.raises(IntegrityError):load(completed)
+
+
+def test_credit_limit_display_format_preserves_numeric_data_and_csv(monkeypatch):
+    import json
+    from app.views import risk_list
+    downloads = []
+    monkeypatch.setattr(risk_list, '_staff_panel', lambda frame: None)
+    monkeypatch.setattr(risk_list, '_batch_panel', lambda meta: None)
+    monkeypatch.setattr(risk_list.st, 'download_button',
+                        lambda label, content, filename: downloads.append(content))
+    ui = AppTest.from_string("""
+import pandas as pd
+from app.views.risk_list import render
+frame = pd.DataFrame(dict(risk_rank=[1,2], customer_id=[1,2], risk_score=[.8,.7],
+    in_list=[1,1], factor_1=['',''], factor_2=['',''], factor_3=['',''],
+    limit_bal=[220000,9000]))
+render(frame, {'mode':'新資料預警（模擬）'})
+""").run()
+    assert not ui.exception
+    assert len(ui.dataframe) == 2
+    for table in ui.dataframe:
+        config = json.loads(table.proto.columns)
+        assert config['信用額度']['type_config'] == {'type': 'number', 'format': '%,d'}
+        values = table.value['信用額度']
+        assert pd.api.types.is_numeric_dtype(values)
+        assert values.tolist() == [220000, 9000]
+        assert values.sort_values().tolist() == [9000, 220000]
+    expected = ui.dataframe[0].value.to_csv(index=False).encode('utf-8-sig')
+    assert downloads == [expected]
+    csv = downloads[0].decode('utf-8-sig')
+    assert '220000' in csv and '220,000' not in csv

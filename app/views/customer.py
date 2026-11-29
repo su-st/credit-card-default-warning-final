@@ -49,9 +49,10 @@ def _show_customer_summary(df, c, meta):
     selected = df["in_list"].eq(1)
     count = int(selected.sum())
     a, b, d = st.columns(3)
-    a.metric("風險分數", f"{c['risk_score']:.2f}")
+    a.metric("風險分數", f"{c['risk_score']:.2f}", help="風險分數用於排序，數值越高代表模型判斷的風險越高。它不是違約機率，例如分數 0.9 不代表有 90% 的機率會違約。")
     b.metric("全體風險排名", f"{rank:,} / {len(df):,}")
     d.metric("預警名單狀態", "名單內" if c["in_list"] == 1 else "名單外")
+    st.caption("風險分數用於排序，不是違約機率。")
     if c["in_list"] == 1:
         # 依交接檔既有排名呈現名單內位置，不重算分數或名單。
         list_position = int((selected & df["risk_rank"].le(rank)).sum())
@@ -79,11 +80,15 @@ def render(df, meta):
     if df.empty:
         st.warning("目前沒有可供查詢的客戶資料。")
         return
-    default_id = int(df.iloc[0]["customer_id"])
-    cid = st.number_input("客戶 ID", min_value=1, value=default_id, step=1)
+    # Durable values are independent of widgets, which Streamlit removes on navigation.
+    default_id = st.session_state.get("customer_selected_id", int(df.iloc[0]["customer_id"]))
+    st.session_state.setdefault("customer_id_input", default_id)
+    cid = st.number_input("客戶 ID", min_value=1, step=1, key="customer_id_input")
+    st.session_state["customer_selected_id"] = cid
     if st.session_state.get("customer_content_id") != cid:
         for key in ("exp", "msg", "customer_explanation", "customer_message",
-                    "customer_approval", "customer_confirmed", "customer_care_generation"):
+                    "customer_approval", "customer_confirmed", "customer_care_generation",
+                    "customer_saved_message"):
             st.session_state.pop(key, None)
         st.session_state["customer_content_id"] = cid
         outcome = None
@@ -137,8 +142,11 @@ def render(df, meta):
             st.text(record["text"])
             st.warning(f"草稿不符合發送白名單：{send_reason}。產生時已改用固定模板，仍需行員確認。")
     st.caption("下方為待確認的客戶訊息，不是上方的研究草稿。")
+    if "customer_message" not in st.session_state:
+        st.session_state["customer_message"] = st.session_state.get("customer_saved_message", "")
     msg = st.text_area("行員可直接修改內容", key="customer_message", height=120,
                        on_change=_invalidate_confirmation)
+    st.session_state["customer_saved_message"] = msg
     reason = explain.check_care(msg)
     st.caption("目前僅允許固定模板內容，其他改寫須另行審核。修改後請重新確認。")
     if msg and reason:
