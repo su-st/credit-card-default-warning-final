@@ -1,0 +1,6 @@
+component,phase,n_calls,unit,median,mean,p95,maximum,fallback_count,data_level,model_timing_data_note,run_id,model_id,policy_id
+M1-NS,single_customer_warm,500,ms,2.0420275,2.13643963,2.5208391499999983,7.426837,0,L1,推論時間與資料內容無關，故使用訓練集，未讀取測試集,20261130-085520-d7e2e45ffa19,xgb-tuned-m1-ns-s42train-541e2b285da6,single-03535ef03fa5e705
+M1-NS,batch_6000,1,ms,6.390727,6.390727,6.390727,6.390727,0,L1,推論時間與資料內容無關，故使用訓練集，未讀取測試集,20261130-085520-d7e2e45ffa19,xgb-tuned-m1-ns-s42train-541e2b285da6,single-03535ef03fa5e705
+TAIDE,first_call_cold_start,1,s,6.596531034,6.596531034,6.596531034,6.596531034,0,L2,推論時間與資料內容無關，故使用訓練集，未讀取測試集,20261130-085520-d7e2e45ffa19,xgb-tuned-m1-ns-s42train-541e2b285da6,single-03535ef03fa5e705
+TAIDE,subsequent_19_calls,19,s,0.888136391,0.8891425279473684,1.0113033840999999,1.048026409,0,L2,推論時間與資料內容無關，故使用訓練集，未讀取測試集,20261130-085520-d7e2e45ffa19,xgb-tuned-m1-ns-s42train-541e2b285da6,single-03535ef03fa5e705
+TAIDE,all_20_calls,20,s,0.8908320715,1.17451195325,1.3254516402500038,6.596531034,0,L2,推論時間與資料內容無關，故使用訓練集，未讀取測試集,20261130-085520-d7e2e45ffa19,xgb-tuned-m1-ns-s42train-541e2b285da6,single-03535ef03fa5e705
