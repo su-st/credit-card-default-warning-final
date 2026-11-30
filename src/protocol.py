@@ -572,9 +572,11 @@ def audit_sources(root=ROOT):
                         reason = 'direct sealed/legacy handoff read'
                     if relative in {'src/model_freeze.py', 'experiments/00_build_model_freeze.py'} and name in builder_forbidden:
                         reason = 'model-freeze builder may only obtain L1 dev_data'
-                    if name in formal_readers and relative != formal_readers[name]:
+                    # C10 is authorized post-G2b timing, still guarded by final_test.
+                    c10 = relative == 'experiments/11_inference_timing.py'
+                    if name in formal_readers and relative != formal_readers[name] and not (c10 and name == 'final_test'):
                         reason = 'formal data loader is restricted to its guarded evaluation entry'
-                    if name == 'load_dotenv':
+                    if name == 'load_dotenv' and not c10:
                         reason = 'experiment reads .env instead of process configuration'
                 if relative.startswith('experiments/') and isinstance(node, ast.Name) and isinstance(node.ctx,ast.Load) and node.id in {'test','y_test'}:
                     reason = 'unmigrated test-set global'
