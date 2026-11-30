@@ -3,6 +3,8 @@
 Run from the project root: python experiments/11_inference_timing.py
 Loads dotenv like app/main.py, with existing process environment taking priority.
 Never calls LINE. Only aggregate timings and nonsecret provenance are persisted.
+Model timing uses L1 training data only, no raw test data loader is called.
+TAIDE uses the existing verified platform L2 handoff only.
 The first of 20 TAIDE calls is reported separately, without forcing an unload.
 """
 import contextlib
@@ -28,11 +30,16 @@ from src.registry import IntegrityError, Registry, content_hash, file_hash, writ
 
 PLATFORM_RUN_ID = '20261122-144512-34512c5d87a3'
 MODEL_ID = 'xgb-tuned-m1-ns-s42train-541e2b285da6'
+MODEL_DATA_NOTE = '推論時間與資料內容無關，故使用訓練集，未讀取測試集'
+DATA_SCOPE = dict(model_timing_level='L1', taide_input_level='L2',
+                  model_timing_data_note=MODEL_DATA_NOTE,
+                  data_access='Model timings use L1 only; TAIDE reads the existing verified L2 handoff, not raw test data')
 PARAMETERS = dict(warmup_calls=10, sample_size=100, repeats_per_customer=5,
                   random_state=42, taide_calls=20,
                   clock='perf_counter_ns', p95_method='numpy.percentile linear',
-                  sample_order='sort L2 customer IDs then pandas.sample',
-                  taide_sample='first 20 of same sample',
+                  sample_order='sort L1 customer IDs then pandas.sample',
+                  batch_source='first 6000 rows of L1 training split',
+                  taide_sample='sort verified L2 handoff IDs, sample 100 with random_state=42, first 20',
                   cold_start_definition='First call, no forced unload; prior residency recorded',
                   model_scope='Pipeline.predict_proba on prepared rows, includes pipeline transformations; excludes loading, feature preparation and row extraction',
                   taide_scope='explain.generate including prompt, HTTP, parsing, quality check and fallback')
@@ -107,7 +114,7 @@ def hardware(model, ollama_version):
         xgboost_runtime={key: runtime[key] for key in ('device', 'nthread', 'n_jobs') if key in runtime})
 
 
-def measure(model, X, sampled, predictions, explain):
+def measure(model, X, sampled, taide_customers, explain):
     rows = [sampled.iloc[[i]] for i in range(int(PARAMETERS['sample_size']))]
     for _ in range(int(PARAMETERS['warmup_calls'])):
         model.predict_proba(rows[0])[:, 1]
@@ -120,16 +127,16 @@ def measure(model, X, sampled, predictions, explain):
             if not np.isfinite(score).all():
                 raise IntegrityError('Nonfinite model prediction')
     start = time.perf_counter_ns()
-    scores = model.predict_proba(X)[:, 1]
+    scores = model.predict_proba(X.iloc[:6000])[:, 1]
     batch_ms = (time.perf_counter_ns() - start) / 1e6
-    np.testing.assert_allclose(scores, predictions.loc[X.index, 'risk_score'], rtol=0, atol=1e-7)
+    if len(scores) != 6000 or not np.isfinite(scores).all():
+        raise IntegrityError('Invalid L1 batch prediction')
     results = [summarize('M1-NS', 'single_customer_warm', durations, 'ms'),
                summarize('M1-NS', 'batch_6000', [batch_ms], 'ms')]
     before = residency(explain)
     print('Model timing complete. TAIDE resident before first call:', before['resident'], flush=True)
     times, fallbacks = [], []
-    for number, cid in enumerate(sampled.index[:PARAMETERS['taide_calls']], 1):
-        customer = predictions.loc[cid]
+    for number, (cid, customer) in enumerate(taide_customers.iterrows(), 1):
         facts = {key: customer[key] for key in ('risk_score', 'risk_rank', 'in_list', 'factor_1', 'factor_2', 'factor_3')}
         facts['customer_id'] = int(cid)
         # generate can print drafts or connection details. Never forward or save them.
@@ -147,7 +154,31 @@ def measure(model, X, sampled, predictions, explain):
         summarize('TAIDE', 'subsequent_19_calls', times[1:], 's', sum(fallbacks[1:])),
         summarize('TAIDE', 'all_20_calls', times, 's', sum(fallbacks)),
     ])
-    return pd.DataFrame(results), before, residency(explain)
+    table = pd.DataFrame(results)
+    table['data_level'] = np.where(table.component == 'M1-NS', 'L1', 'L2')
+    table['model_timing_data_note'] = MODEL_DATA_NOTE
+    return table, before, residency(explain)
+
+
+def prepare_inputs(bundle, entry):
+    """Model timings use only L1, TAIDE uses only already verified handoff facts."""
+    frame = p.dev_data()
+    record = bundle['model_record']
+    if frame.attrs.get('level') != 'L1' or len(frame) != 24000:
+        raise IntegrityError('Model timing requires the 24000-row L1 training split')
+    if content_hash(frame.index.tolist()) != record['training_ids_hash']:
+        raise IntegrityError('L1 training IDs differ from the frozen model')
+    X, columns = model_freeze.features(frame, entry['configuration'], bundle['run']['rules_freeze_id'])
+    if columns != record['columns'] or not X.index.equals(frame.index):
+        raise IntegrityError('L1 feature or customer alignment mismatch')
+    sampled = X.sort_index().sample(n=PARAMETERS['sample_size'], random_state=PARAMETERS['random_state'])
+    handoff = bundle['predictions'].set_index('customer_id')
+    if len(handoff) != 6000 or len(X.index.intersection(handoff.index)):
+        raise IntegrityError('Training and platform handoff IDs must be disjoint')
+    taide_customers = handoff.sort_index().sample(
+        n=PARAMETERS['sample_size'], random_state=PARAMETERS['random_state']).iloc[:PARAMETERS['taide_calls']]
+    taide_customers = taide_customers.loc[:, ['risk_score', 'risk_rank', 'in_list', 'factor_1', 'factor_2', 'factor_3']]
+    return X, sampled, taide_customers
 
 
 def main():
@@ -173,26 +204,22 @@ def main():
         raise IntegrityError('Unexpected platform model')
     model, _ = registry.load_model(record)
     _, entry, _, _ = registry.frozen_entry(meta['model_freeze_id'], 'platform-c')
-    frame = p.final_test(meta['model_freeze_id'])
-    X, columns = model_freeze.features(frame, entry['configuration'], meta['rules_freeze_id'])
-    predictions = bundle['predictions'].set_index('customer_id')
-    if columns != record['columns'] or len(X) != 6000 or set(X.index) != set(predictions.index):
-        raise IntegrityError('Platform feature or customer alignment mismatch')
-    sampled = X.sort_index().sample(n=PARAMETERS['sample_size'], random_state=PARAMETERS['random_state'])
+    X, sampled, taide_customers = prepare_inputs(bundle, entry)
     environment = hardware(model, version)
     run = p.start_run('L2', 'C10 inference timing', model_freeze_id=meta['model_freeze_id'],
                       rules_freeze_id=meta['rules_freeze_id'], entry='platform-c')
     try:
         run.update(work_card='C10', platform_run_id=PLATFORM_RUN_ID, measurement_parameters=PARAMETERS,
                    measurement_script='experiments/11_inference_timing.py', measurement_script_sha256=file_hash(__file__),
-                   source_predictions_sha256=meta['predictions_sha256'], sampled_ids_hash=content_hash(sampled.index.tolist()))
+                   source_predictions_sha256=meta['predictions_sha256'], sampled_ids_hash=content_hash(sampled.index.tolist()),
+                   taide_sampled_ids_hash=content_hash(taide_customers.index.tolist()), **DATA_SCOPE)
         if run.meta['git_dirty']:
             raise RuntimeError('Measurement run must be clean')
-        table, before, after = measure(model, X, sampled, predictions, explain)
+        table, before, after = measure(model, X, sampled, taide_customers, explain)
         environment.update(run_id=run.run_id, model_id=MODEL_ID, policy_id=run.meta['policy_id'],
                            platform_run_id=PLATFORM_RUN_ID, git_commit=run.meta['git_commit'],
                            git_dirty=run.meta['git_dirty'], total_wall_seconds=time.perf_counter()-started,
-                           taide_residency_before_first_call=before, taide_residency_after=after)
+                           taide_residency_before_first_call=before, taide_residency_after=after, **DATA_SCOPE)
         run.save_csv('inference_timing', table)
         write_json(run.result_path / 'environment.json', environment)
         run.update(environment_sha256=file_hash(run.result_path / 'environment.json'),
