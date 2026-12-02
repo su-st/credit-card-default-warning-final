@@ -43,6 +43,15 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _execution_metadata(root):
+    """Shared provenance for fitted-model runs and artifact-free L1 summaries."""
+    return dict(
+        git_commit=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip(),
+        git_dirty=git_dirty(root), python=platform.python_version(),
+        packages={name: importlib.metadata.version(name) for name in
+                  ('pandas', 'numpy', 'scikit-learn', 'xgboost', 'joblib', 'pytest')})
+
+
 def json_value(value):
     """Represent full estimator parameters without repr/memory addresses."""
     if isinstance(value, np.generic):
@@ -332,13 +341,9 @@ class Registry:
             raise FileExistsError(result)
         path.mkdir(parents=True, exist_ok=False)
         try:
-            commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-            dirty = git_dirty(ROOT)
-            packages = {p: importlib.metadata.version(p) for p in (
-                "pandas", "numpy", "scikit-learn", "xgboost", "joblib", "pytest")}
             meta = dict(run_id=run_id, level=level, model_id=model_id, description=description,
                         rules_freeze_id=rules_freeze_id, status="running", created_at=now(),
-                        git_commit=commit, git_dirty=dirty, python=platform.python_version(), packages=packages)
+                        **_execution_metadata(ROOT))
             if frozen is not None:
                 _, selected, source, freeze_hash = frozen
                 meta.update(model_freeze_id=model_freeze_id, entry=entry,
@@ -362,11 +367,51 @@ class Registry:
             write_json(path / "run.json", {"run_id": run_id, "status": "failed"}, exclusive=not (path / "run.json").exists())
             raise
 
+    def start_summary(self, description, *, rules_freeze_id):
+        """L1 multi-model aggregate, with no claimed single fitted model or policy.
+
+        Uses the standard Run lifecycle. Callers record definitions and aggregate
+        CSV hashes before finish. No model artifacts or row-level predictions are
+        needed or invented for a diagnostic summary.
+        """
+        self.load_rules(rules_freeze_id)
+        run_id = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-') + uuid4().hex[:12]
+        meta = dict(run_id=run_id, level='L1', record_kind='summary', description=description,
+                    rules_freeze_id=rules_freeze_id,
+                    rules_freeze_sha256=file_hash(self.outputs/'frozen'/f'rules-{rules_freeze_id}.json'),
+                    status='running', created_at=now(), **_execution_metadata(self.root))
+        path = self.runs/run_id
+        if (self.results/run_id).exists():
+            raise FileExistsError(self.results/run_id)
+        path.mkdir(parents=True, exist_ok=False)
+        write_json(path/'run.json', meta)
+        return Run(self, meta)
+
+    def _load_summary(self, run_id, meta, *, allow_running):
+        if (meta.get('run_id') != run_id or meta.get('level') != 'L1'
+                or meta.get('status') != 'complete' and not (allow_running and meta.get('status') == 'running')):
+            raise IntegrityError('Invalid L1 summary identity/status')
+        if {'model_id', 'model_hash', 'model_path', 'model_record', 'policy_id', 'policy_hash', 'protocol_run'} & meta.keys():
+            raise IntegrityError('Summary cannot impersonate a fitted model or policy run')
+        self.load_rules(meta['rules_freeze_id'])
+        if file_hash(self.outputs/'frozen'/f"rules-{meta['rules_freeze_id']}.json") != meta['rules_freeze_sha256']:
+            raise IntegrityError('Summary frozen rules checksum mismatch')
+        artifacts = meta.get('summary_artifacts')
+        if not isinstance(artifacts, dict) or not artifacts:
+            raise IntegrityError('Summary must bind its aggregate CSV artifacts')
+        for name, checksum in artifacts.items():
+            identifier(name)
+            if not name.endswith('.csv') or file_hash(self.results/run_id/name) != checksum:
+                raise IntegrityError('Summary artifact checksum mismatch')
+        return {'run': meta}
+
     def load_run(self, run_id, *, allow_running=False):
         from .threshold import validate_threshold
 
         path = self.runs / identifier(run_id)
         meta = read_json(path / "run.json")
+        if meta.get("record_kind") == "summary":
+            return self._load_summary(run_id, meta, allow_running=allow_running)
         if meta.get("protocol_run"):
             from ._protocol_runs import load_protocol_run
             return load_protocol_run(self, run_id, allow_running=allow_running)
