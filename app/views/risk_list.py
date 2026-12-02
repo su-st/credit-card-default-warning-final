@@ -13,10 +13,23 @@ def _table(frame):
                  'limit_bal': '信用額度'})
 
 
-def _show(frame):
-    st.dataframe(frame, hide_index=True, width='stretch',
+def _show(frame, *, selectable=False):
+    return st.dataframe(frame, hide_index=True, width='stretch',
+                 key='warning_list_selection' if selectable else None,
+                 on_select='rerun' if selectable else 'ignore', selection_mode='single-row',
                  column_config={'信用額度': st.column_config.NumberColumn(format='%,d'),
                                 '風險分數': st.column_config.NumberColumn(format='%.4f', help='風險分數用於排序，數值越高代表模型判斷的風險越高。它不是違約機率，例如分數 0.9 不代表有 90% 的機率會違約。')})
+
+
+def _selected_customer_id(frame, event):
+    """Selection positions refer to the displayed frame, not its pandas index."""
+    rows = event.get('selection', {}).get('rows', [])
+    if len(rows) != 1:
+        return None
+    position = rows[0]
+    if isinstance(position, bool) or not isinstance(position, int) or not 0 <= position < len(frame):
+        return None
+    return int(frame.iloc[position]['客戶 ID'])
 
 
 def _staff_panel(frame):
@@ -78,8 +91,9 @@ def _batch_panel(meta=None):
         st.error('批次紀錄無法驗證，請人工確認。')
 
 
-def render(df, meta):
+def render(df, meta, *, customer_page=None):
     st.header('每月風險名單')
+    st.caption('可使用上方導覽列切換頁面，或點選預警名單中的一列，再按「查看這位客戶的詳細資料」前往單一客戶查詢。')
     st.caption('預警名單依本次政策決定並按風險排名顯示，瀏覽範圍不會改變預警名單。')
     selected = df.loc[df['in_list'].eq(1)]
     if meta['mode'] == BACKTEST:
@@ -95,7 +109,17 @@ def render(df, meta):
     st.caption('模型判斷依據，不代表違約原因')
     st.subheader('預警名單')
     show = _table(selected)
-    _show(show)
+    customer_action = st.container()
+    event = _show(show, selectable=True)
+    selected_id = _selected_customer_id(show, event)
+    if selected_id is not None:
+        with customer_action:
+            if st.button('查看這位客戶的詳細資料', key='view_selected_customer', type='primary',
+                         icon=':material/person_search:', disabled=customer_page is None) and customer_page is not None:
+                st.session_state['customer_selected_id'] = selected_id
+                # Discard the old widget value so customer.render restores the durable ID.
+                st.session_state.pop('customer_id_input', None)
+                st.switch_page(customer_page)
     st.download_button('下載預警名單 CSV', show.to_csv(index=False).encode('utf-8-sig'), 'risk_list.csv')
     with st.expander('瀏覽範圍（不改變預警名單）'):
         n = st.slider('瀏覽前幾名', min_value=1, max_value=len(df),

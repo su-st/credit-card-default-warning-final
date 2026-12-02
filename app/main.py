@@ -33,7 +33,7 @@ with st.container(key='toolbar', horizontal=True,
     context = (meta['run_id'], meta['predictions_sha256'], mode)
     if st.session_state.get('platform_context') != context:
         for key in list(st.session_state):
-            if key.startswith('customer_') or key in ('exp', 'msg'):
+            if (isinstance(key, str) and key.startswith('customer_')) or key in ('exp', 'msg'):
                 st.session_state.pop(key, None)
         st.session_state['platform_context'] = context
 
@@ -56,7 +56,7 @@ elif meta['level'] == 'L1-H':
 
 
 def show_risk_list():
-    risk_list.render(df, meta)
+    risk_list.render(df, meta, customer_page=customer_page)
 
 
 def show_customer():
@@ -67,11 +67,12 @@ def show_fairness():
     fairness.render(df, meta)
 
 
+customer_page = st.Page(show_customer, title='單一客戶查詢', icon=':material/person_search:',
+                        url_path='customer', help='查詢客戶風險因素與產生說明及關懷草稿。')
 pg = st.navigation([
     st.Page(show_risk_list, title='每月風險名單', icon=':material/format_list_bulleted:',
             url_path='risk-list', default=True, help='瀏覽本期預警名單、風險排名與行員摘要。'),
-    st.Page(show_customer, title='單一客戶查詢', icon=':material/person_search:',
-            url_path='customer', help='查詢客戶風險因素與產生說明及關懷草稿。'),
+    customer_page,
     st.Page(show_fairness, title='公平性監控', icon=':material/balance:',
             url_path='fairness', help='檢視歷史回測的族群指標與模型公平性比較。'),
 ], position='top')
@@ -80,4 +81,6 @@ if st.session_state.get('platform_page') != pg.title:
     if pg.title == '單一客戶查詢':
         customer._invalidate_confirmation()
     st.session_state['platform_page'] = pg.title
+if mode == BACKTEST and pg.title in ('每月風險名單', '單一客戶查詢'):
+    st.info('若要使用模擬資料，請開啟上方工具列的「新資料預警（模擬）」開關。')
 pg.run()
